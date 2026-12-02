@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Title</title>
+</head>
+<body>
+<center>
+    <span style="color:#165DFF; font-size:24px; font-weight:bold;">LangGraph 实战 04 (下)</span>
+    <br>
+    <span style="color:#86909C; font-size:16px;">用 LangGraph 跑通生产级多 Agent 客服系统</span>
+    <br>
+    <span style="color:#86909C; font-size:14px;">串起完整流程 + 人工中断</span>
+    <br><br>
+    <span style="color:#4080FF; font-size:14px;">AI全栈转型笔记 · 框架篇</span>
+</center>
+
+<br>
+<hr style="border-color:#274B94;">
+<br>
+
+<center>
+    <span style="color:#C9D8FF; font-size:15px;">接上回，所有核心节点已实现</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:15px;">本期目标：拼接完整流程、增加人工中断能力</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:15px;">打通 LangGraph 与 Dify 底层认知</span>
+</center>
+
+<br>
+<hr style="border-color:#274B94;">
+<br>
+
+<center>
+    <span style="color:#69B1FF; font-size:18px; font-weight:bold;">一、串起完整流程图</span>
+</center>
+<br>
+<center>
+    <span style="color:#C9D8FF; font-size:14px;">路由函数：根据意图走不同分支</span>
+</center>
+
+<pre style="color:#E8F3FF; font-size:12px; background:#0F2447; padding:12px; border-radius:6px;">
+def route_by_intent(state: CustomerServiceState) -> str:
+    """意图路由：根据分类结果分发到对应节点"""
+    intent = state["intent"]
+    route_map = {
+        "pre_sale": "pre_sale_agent",   # 售前 Agent
+        "after_sale": "after_sale_agent", # 售后 Agent
+        "order": "order_agent",         # 订单 Agent
+        "other": "human_transfer"       # 转人工
+    }
+    return route_map.get(intent, "human_transfer")
+</pre>
+
+<br>
+<center>
+    <span style="color:#C9D8FF; font-size:14px;">状态图组装与编译</span>
+</center>
+
+<pre style="color:#E8F3FF; font-size:12px; background:#0F2447; padding:12px; border-radius:6px;">
+from langgraph.graph import StateGraph, END
+
+workflow = StateGraph(CustomerServiceState)
+
+# 注册节点
+workflow.add_node("intent_classify", intent_classify_node)
+workflow.add_node("pre_sale_agent", pre_sale_agent_node)
+workflow.add_node("after_sale_agent", after_sale_agent_node)
+workflow.add_node("order_agent", order_agent_node)
+workflow.add_node("order_tools", tool_node)
+workflow.add_node("human_transfer", human_transfer_node)
+
+workflow.set_entry_point("intent_classify")
+
+# 意图条件路由
+workflow.add_conditional_edges(
+    "intent_classify",
+    route_by_intent,
+    {
+        "pre_sale_agent": "pre_sale_agent",
+        "after_sale_agent": "after_sale_agent",
+        "order_agent": "order_agent",
+        "human_transfer": "human_transfer"
+    }
+)
+
+# 订单Agent工具调用循环
+workflow.add_conditional_edges(
+    "order_agent",
+    lambda state: "order_tools" if state["messages"][-1].tool_calls else END,
+    {"order_tools": "order_tools", END: END}
+)
+workflow.add_edge("order_tools", "order_agent")
+
+# 分支结束
+workflow.add_edge("pre_sale_agent", END)
+workflow.add_edge("after_sale_agent", END)
+workflow.add_edge("human_transfer", END)
+
+app = workflow.compile()
+</pre>
+
+<br>
+<center>
+    <span style="color:#C9D8FF; font-size:14px;">测试示例</span>
+</center>
+
+<pre style="color:#E8F3FF; font-size:12px; background:#0F2447; padding:12px; border-radius:6px;">
+# 售前测试
+result = app.invoke({
+    "user_question": "这款手机有几种颜色可选？",
+    "messages": [("user", "这款手机有几种颜色可选？")]
+})
+
+# 订单查询测试
+result = app.invoke({
+    "user_question": "帮我查下ORD123的物流到哪了",
+    "messages": [("user", "帮我查下ORD123的物流到哪了")]
+})
+</pre>
+
+<br>
+<hr style="border-color:#274B94;">
+<br>
+
+<center>
+    <span style="color:#69B1FF; font-size:18px; font-weight:bold;">二、进阶能力：人工中断（企业落地刚需）</span>
+</center>
+<br>
+<center>
+    <span style="color:#C9D8FF; font-size:14px;">退款、改订单、大额高危操作，必须人工审核</span>
+</center>
+
+<pre style="color:#E8F3FF; font-size:12px; background:#0F2447; padding:12px; border-radius:6px;">
+from langgraph.checkpoint.memory import MemorySaver
+
+memory = MemorySaver()
+app = workflow.compile(
+    checkpointer=memory,
+    interrupt_before=["order_tools"]
+)
+
+config = {"configurable": {"thread_id": "conv_001"}}
+
+# 第一步：执行到工具前自动暂停
+app.invoke({
+    "user_question": "帮我退掉ORD123这个订单",
+    "messages": [("user", "帮我退掉ORD123这个订单")]
+}, config)
+
+# 人工确认后，恢复流程
+app.invoke(None, config)
+</pre>
+
+<br>
+<center>
+    <span style="color:#86909C; font-size:14px;">✅ AI 提方案，人做决策，可控优先</span>
+</center>
+
+<br>
+<hr style="border-color:#274B94;">
+<br>
+
+<center>
+    <span style="color:#69B1FF; font-size:18px; font-weight:bold;">三、LangGraph ↔ Dify 对照</span>
+</center>
+<br>
+<center>
+    <span style="color:#C9D8FF; font-size:14px;">打通两套体系认知</span>
+</center>
+<br>
+
+<center>
+    <span style="color:#C9D8FF; font-size:14px;">State 状态对象 &nbsp;&nbsp;｜&nbsp;&nbsp; 流程全局变量</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:14px;">Node 节点 &nbsp;&nbsp;｜&nbsp;&nbsp; LLM / 工具节点</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:14px;">Conditional Edge &nbsp;&nbsp;｜&nbsp;&nbsp; 条件分支</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:14px;">中断 + Checkpoint &nbsp;&nbsp;｜&nbsp;&nbsp; 人工审核节点</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:14px;">MemorySaver &nbsp;&nbsp;｜&nbsp;&nbsp; 会话状态持久化</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:14px;">编译后的 app &nbsp;&nbsp;｜&nbsp;&nbsp; 发布后的工作流应用</span>
+</center>
+
+<br>
+<center>
+    <span style="color:#86909C; font-size:14px;">Dify = 可视化封装版 LangGraph</span>
+</center>
+
+<br>
+<hr style="border-color:#274B94;">
+<br>
+
+<center>
+    <span style="color:#69B1FF; font-size:18px; font-weight:bold;">四、落地踩坑清单</span>
+</center>
+<br>
+<center>
+    <span style="color:#C9D8FF; font-size:14px;">▫️ 状态字段够用即可，减少维护成本</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:14px;">▫️ 意图分类提示词要精细，入口决定成败</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:14px;">▫️ 工具循环增加最大次数，避免死循环</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:14px;">▫️ 节点单一职责，方便调试复用</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:14px;">▫️ 保留转人工兜底，可控比智能更重要</span>
+</center>
+
+<br>
+<hr style="border-color:#274B94;">
+<br>
+
+<center>
+    <span style="color:#69B1FF; font-size:18px; font-weight:bold;">转型感悟</span>
+</center>
+<br>
+<center>
+    <span style="color:#C9D8FF; font-size:14px;">AI应用开发，是软件工程在新场景的延伸</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:14px;">90%企业落地，难点不是算法，而是稳定可控</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:14px;">这正是传统开发者的核心优势</span>
+</center>
+
+<br>
+<hr style="border-color:#274B94;">
+<br>
+
+<center>
+    <span style="color:#69B1FF; font-size:18px; font-weight:bold;">结尾</span>
+</center>
+<br>
+<center>
+    <span style="color:#C9D8FF; font-size:14px;">本系列从零搭建多角色客服Agent</span>
+    <br>
+    <span style="color:#C9D8FF; font-size:14px;">意图路由｜工具循环｜人工审核</span>
+    <br><br>
+    <span style="color:#4080FF; font-size:14px;">👉 左下角原文链接，获取完整源码</span>
+    <br>
+    <span style="color:#86909C; font-size:14px;">下期预告：经典Agent范式与LangGraph实现</span>
+    <br><br>
+    <span style="color:#C9D8FF; font-size:14px;">传统开发转型AI全栈 · 持续更新</span>
+    <br>
+    <span style="color:#86909C; font-size:14px;">点赞 + 关注，一起修炼Agent内功</span>
+</center>
+
+</body>
+</html>
